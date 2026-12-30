@@ -16,7 +16,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import AsyncIterator, Literal
@@ -82,8 +81,7 @@ WORKER_CREDENTIAL_ENV_DENYLIST: tuple[str, ...] = (
 
 def worker_credential_env(private_dir: Path, *, scrub_subprocess_env: bool = True) -> dict[str, str]:
     """Environment overrides under which a Worker's git and gh hold no usable
-    credentials, for the Claude Worker's CLI (so its Bash inherits them) and the
-    Mercury adapter's `run_command`.
+    credentials, for the Claude Worker's CLI (so its Bash inherits them).
 
     gh and git's osxkeychain helper keep their token in the macOS Keychain, which
     scrubbing environment variables does not touch, so the Worker is pointed at
@@ -95,9 +93,9 @@ def worker_credential_env(private_dir: Path, *, scrub_subprocess_env: bool = Tru
 
     This does NOT close the Keychain: a process that talks to the keychain daemon
     itself (`security find-*`, git's osxkeychain helper run directly) is not
-    stopped by any of it. The Mercury sandbox denies the daemon's mach lookup; the
-    Claude CLI's sandbox has no such setting, so for the Claude Worker the only
-    real boundary is a separate macOS user or a keychain-less host.
+    stopped by any of it. The Claude CLI's sandbox has no setting to deny the
+    daemon's mach lookup, so the only real boundary is a separate macOS user or a
+    keychain-less host.
     """
     private_dir.mkdir(parents=True, exist_ok=True)
     gh_config = private_dir / "gh-config"
@@ -503,8 +501,8 @@ def build_confinement_hook(project_dir: Path):
     ) -> HookJSONOutput:
         tool_name = input_data.get("tool_name", "")
         if tool_name == "Bash":
-            # Defence in depth: the denylist the Mercury adapter's run_command
-            # also applies (`guardrails.bash_allowed`). A pattern list is not a
+            # Defence in depth: the operator denylist
+            # (`guardrails.bash_allowed`). A pattern list is not a
             # boundary (a shell can say the same thing many ways); what makes
             # remote writes impossible is that the Worker holds no credentials
             # (`worker_credential_env`) and cannot write outside its worktree.
@@ -559,19 +557,15 @@ class ConfinementUnavailableError(RuntimeError):
     instead of starting an unconfined Worker."""
 
 
-def require_sandbox_platform(*, need_socat: bool = True, probe_args: tuple[str, ...] = ()) -> None:
+def require_sandbox_platform() -> None:
     """Raise ConfinementUnavailableError unless an OS sandbox can run here:
     Seatbelt (`sandbox-exec`) on macOS, bubblewrap with working user namespaces
-    on Linux (and socat, which the Claude CLI's network proxy needs:
-    ``need_socat``). Shared by the Claude Worker's Bash sandbox and the Mercury
-    adapter's `run_command`, so neither can run unconfined by accident.
-    ``probe_args`` are extra bwrap flags the real invocation uses, so the probe
-    fails exactly where the real command would."""
+    on Linux (and socat, which the Claude CLI's network proxy needs)."""
     if sys.platform == "darwin":
         if not os.path.exists(SANDBOX_EXEC):
             raise ConfinementUnavailableError(f"the macOS sandbox ({SANDBOX_EXEC}) is missing")
     elif sys.platform.startswith("linux"):
-        missing = [tool for tool in ("bwrap", "socat") if (need_socat or tool != "socat") and shutil.which(tool) is None]
+        missing = [tool for tool in ("bwrap", "socat") if shutil.which(tool) is None]
         if missing:
             raise ConfinementUnavailableError(
                 f"the Bash sandbox needs {' and '.join(missing)} on Linux; install "
@@ -582,7 +576,7 @@ def require_sandbox_platform(*, need_socat: bool = True, probe_args: tuple[str, 
         # session would then fail at its first Bash call. Fail here instead.
         try:
             probe = subprocess.run(
-                ["bwrap", "--ro-bind", "/", "/", *probe_args, "--unshare-user", "true"],
+                ["bwrap", "--ro-bind", "/", "/", "--unshare-user", "true"],
                 capture_output=True,
                 timeout=15,
             )
@@ -733,9 +727,8 @@ def git_deny_write_paths(layout: GitLayout) -> list[Path]:
 
 # Credential files and directories a Worker never needs and must not read: ssh
 # keys, gh's and git's stored logins, cloud and registry tokens. The Keychain is
-# NOT covered by file rules (its daemon reads the files, not the Worker): on
-# macOS the Mercury sandbox denies the keychain daemon's mach lookup; the Claude
-# CLI's own sandbox offers no such rule (see worker_credential_env).
+# NOT covered by file rules (its daemon reads the files, not the Worker), and the
+# Claude CLI's sandbox offers no rule for it (see worker_credential_env).
 CREDENTIAL_READ_DENY: tuple[str, ...] = (
     "~/.ssh",
     "~/.gnupg",
@@ -757,182 +750,6 @@ CREDENTIAL_READ_DENY: tuple[str, ...] = (
 def credential_read_denies() -> list[Path]:
     home = Path.home()
     return [home / p[2:] for p in CREDENTIAL_READ_DENY]
-
-
-def _sbpl_string(path: Path | str) -> str:
-    if any(c in str(path) for c in ('"', "\n")):
-        raise ConfinementUnavailableError(f"a path with a quote or newline cannot be put in a sandbox profile: {path!r}")
-    return '"' + str(path).replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-
-# macOS: LaunchServices and launchd start processes OUTSIDE the sandbox on a
-# caller's behalf (`open -a Terminal x.command`, `open -a <app>`), so a confined
-# command could hand its work to an unconfined one; the keychain daemon would
-# hand the Worker the user's stored logins (`security find-internet-password`,
-# git's osxkeychain helper, gh). Their mach lookups are denied (proved: `open -g
-# -j -a Calculator` starts the app under a profile without this and fails with
-# it; the keychain items are readable without it and not with it; git, DNS and
-# curl keep working).
-_MACOS_DENIED_MACH_SERVICES = (
-    "com.apple.coreservices.launchservicesd",
-    "com.apple.lsd.mapdb",
-    "com.apple.lsd.modifydb",
-    "com.apple.lsd.open",
-    "com.apple.coreservices.quarantine-resolver",
-    "com.apple.SecurityServer",
-    "com.apple.secd",
-    "com.apple.securityd",
-)
-
-# The Linux argv's own flags, also used by the preflight probe so it fails where
-# the real command would (an unprivileged container may allow user namespaces
-# but refuse the /proc mount).
-_BWRAP_FLAGS = ("--dev", "/dev", "--proc", "/proc", "--die-with-parent")
-
-_EMPTY_DIR: Path | None = None
-
-
-def _empty_dir() -> Path:
-    """An empty directory (made once) to bind read-only over a path that does not
-    exist yet, so a command cannot create it there."""
-    global _EMPTY_DIR
-    if _EMPTY_DIR is None or not _EMPTY_DIR.exists():
-        _EMPTY_DIR = Path(tempfile.mkdtemp(prefix="orchestrator-empty-"))
-    return _EMPTY_DIR
-
-
-_SBPL_WRITE_OPS = "file-write* file-write-create file-write-data file-write-mode file-write-times file-write-flags file-write-unlink"
-
-
-def _sbpl_write_rules(layout: GitLayout | None, root: Path, tmp: Path) -> str:
-    """Seatbelt write rules: deny everything, then allow the work dir, temp dirs
-    and the git paths the Worker needs; the last matching rule wins."""
-    allow_paths = [root, tmp, Path("/private/tmp"), Path("/private/var/tmp")]
-    denied: list[str] = []
-    extra = ""
-    if layout is not None and not layout.linked:
-        # A plain repo: the git dir is inside the work dir. Keep it as an entry
-        # (no `mv .git .g` and rebuild), and its hooks and config read-only.
-        g = layout.git_dir
-        denied += [f"(literal {_sbpl_string(g)})", f"(subpath {_sbpl_string(g / 'hooks')})", f"(literal {_sbpl_string(g / 'config')})"]
-    elif layout is not None:
-        # A LINKED worktree: ONLY its own admin dir, its own branch ref (and lock)
-        # and reflog, and the object store (create-only: no overwriting or
-        # deleting an existing object) are writable in the shared git dir.
-        # The rest of it (other refs, HEAD, index, packed-refs, info, hooks,
-        # config, other worktrees) stays denied by the blanket deny above.
-        allow_paths.append(layout.git_dir)
-        denied += [f"(literal {_sbpl_string(layout.work / '.git')})"]
-        # `objects/info/alternates` would repoint the object store (a new file is
-        # a create, which the create-only objects rule allows): keep the dir out.
-        denied += [f"(subpath {_sbpl_string(layout.common_dir / 'objects' / 'info')})"]
-        # `objects/pack` too: a forged pack shadows existing objects (git reads
-        # packs before loose objects); a commit writes loose objects only, so
-        # `git gc` / `repack` / `fetch` are refused here.
-        denied += [f"(subpath {_sbpl_string(layout.common_dir / 'objects' / 'pack')})"]
-        denied += [f"(literal {_sbpl_string(layout.git_dir / n)})" for n in ("commondir", "gitdir", "config.worktree")]
-        own = layout.own_ref
-        if own is not None:
-            log = layout.common_dir / "logs" / "refs" / "heads" / (layout.branch or "")
-            allow_paths += [own, own.with_name(own.name + ".lock"), log, log.with_name(log.name + ".lock")]
-            extra += f"(allow file-write-create (subpath {_sbpl_string(log.parent)}))"
-        objects = layout.common_dir / "objects"
-        tmp_object = r"^" + re.escape(str(objects)) + r"/(.*/)?tmp_[^/]*$"
-        extra += (
-            f"(allow file-write-create (subpath {_sbpl_string(objects)}))"
-            f'(allow file-write-data file-write-mode file-write-times file-write-flags file-write-unlink (regex #"{tmp_object}"))'
-        )
-    allow = " ".join(f"(subpath {_sbpl_string(p)})" for p in allow_paths)
-    rules = (
-        "(deny file-write*)"
-        f"(allow file-write* {allow}"
-        ' (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (subpath "/dev/fd")'
-        ' (regex #"^/dev/ttys[0-9]+$"))'
-        + extra
-    )
-    if denied:
-        # The operations are named: Seatbelt lets an allow of a SPECIFIC operation
-        # (the create-only object store rules above) win over a deny of the
-        # `file-write*` wildcard, whatever the order (proved with the real
-        # profile: a new `objects/info/alternates` was writable).
-        rules += f"(deny {_SBPL_WRITE_OPS} {' '.join(denied)})"
-    return rules
-
-
-def sandboxed_command_argv(command: str, work_dir: Path) -> list[str]:
-    """argv that runs ``command`` in bash under the same write confinement as the
-    Claude Worker's Bash sandbox: filesystem writes only in ``work_dir``, the
-    git paths a commit in it writes, and temp dirs (`/tmp`, `/var/tmp` and the
-    user's temp dir). Used by the Mercury adapter's `run_command`, which has no
-    SDK sandbox to switch on.
-
-    In a linked worktree the shared `.git` is NOT writable except for the
-    Worker's own branch ref, its reflog, its own admin dir and the object store
-    (see `GitLayout`). On macOS (Seatbelt through `sandbox-exec`) the object
-    store is create-only: an existing object cannot be overwritten or deleted. On
-    Linux (bubblewrap, root read-only plus binds) the object store is writable as
-    a whole and the Worker's refs namespace directory is writable (so refs of
-    sibling branches in the same namespace are too); a branch with no namespace
-    (`feature`, not `orchestrator/x`) cannot be confined there and is refused.
-    Credential files are unreadable and, on macOS, the keychain daemon and
-    LaunchServices are unreachable. Raises ConfinementUnavailableError when no
-    sandbox can run here; the caller must then refuse the command, never run it
-    unconfined. Network is not restricted (as for the Claude Worker).
-    """
-    require_sandbox_platform(need_socat=False, probe_args=_BWRAP_FLAGS)
-    root = work_dir.resolve()
-    layout = _git_layout(root)
-    if layout is not None and layout.linked and layout.own_ref is not None:
-        # The ref and reflog directories of the Worker's own branch must exist
-        # (a branch that lives only in packed-refs has none): created here, on
-        # the host, so the sandbox never needs a create right on them.
-        layout.own_ref.parent.mkdir(parents=True, exist_ok=True)
-        (layout.common_dir / "logs" / "refs" / "heads" / (layout.branch or "")).parent.mkdir(parents=True, exist_ok=True)
-    tmp = Path(tempfile.gettempdir()).resolve()
-    if sys.platform == "darwin":
-        mach = " ".join(f'(global-name "{name}")' for name in _MACOS_DENIED_MACH_SERVICES)
-        reads = " ".join(f"(subpath {_sbpl_string(p)})" for p in credential_read_denies())
-        # the launchd-managed ssh-agent socket (SSH_AUTH_SOCK is scrubbed, the socket is not gone)
-        agent = '(deny network-outbound (remote unix-socket (regex #"^/private/tmp/com\\.apple\\.launchd\\.[^/]+/Listeners$")))'
-
-        profile = (
-            "(version 1)(allow default)"
-            + _sbpl_write_rules(layout, root, tmp)
-            + f"(deny mach-lookup {mach})"
-            + f"(deny file-read* {reads})"
-            + agent
-        )
-        return [SANDBOX_EXEC, "-p", profile, "/bin/bash", "-c", command]
-    argv = ["bwrap", "--ro-bind", "/", "/", *_BWRAP_FLAGS]
-    binds = [root, tmp, *(p for p in (Path("/tmp"), Path("/var/tmp")) if p.exists())]
-    protected: list[Path] = []
-    if layout is not None and not layout.linked:
-        protected += [layout.git_dir / "hooks", layout.git_dir / "config"]
-    elif layout is not None:
-        binds += [layout.git_dir, layout.common_dir / "objects"]
-        protected += [layout.work / ".git", *(layout.git_dir / n for n in ("commondir", "gitdir", "config.worktree"))]
-        protected += [layout.common_dir / "objects" / "info", layout.common_dir / "objects" / "pack"]
-        own = layout.own_ref
-        if own is not None:
-            if own.parent == layout.common_dir / "refs" / "heads":
-                raise ConfinementUnavailableError(
-                    f"branch {layout.branch!r} has no namespace (`orchestrator/<task>`), so on Linux its ref "
-                    "cannot be made writable without making every branch of the shared .git writable; "
-                    "use a namespaced branch for the worktree"
-                )
-            logs = layout.common_dir / "logs" / "refs" / "heads" / (layout.branch or "")
-            binds += [own.parent, logs.parent]
-    for path in dict.fromkeys(p.resolve() for p in binds):
-        argv += ["--bind", str(path), str(path)]
-    for path in protected:
-        if path.is_dir() or not path.exists():
-            argv += ["--ro-bind", str(path if path.exists() else _empty_dir()), str(path)]
-        else:
-            argv += ["--ro-bind", str(path), str(path)]
-    for path in credential_read_denies():
-        if path.exists():
-            argv += ["--ro-bind", str(_empty_dir()), str(path)] if path.is_dir() else ["--ro-bind", "/dev/null", str(path)]
-    return [*argv, "--chdir", str(root), "/bin/bash", "-c", command]
 
 
 def _claude_sandbox_filesystem(project_dir: Path) -> dict:

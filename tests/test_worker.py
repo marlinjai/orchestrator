@@ -6,7 +6,6 @@ import pytest
 
 from orchestrator.worker import (
     ConfinementUnavailableError,
-    sandboxed_command_argv,
     CROSS_PROVIDER_KEY_DENYLIST,
     DEFAULT_ALLOWED_TOOLS,
     WORKER_MCP_REGISTRY,
@@ -554,7 +553,7 @@ async def test_confinement_refuses_a_file_with_other_hard_links(tmp_path: Path):
     assert await hook(_tool_call("Edit", file_path=str(root / "plain")), "t1", {}) == {}
 
 
-# ---- the command sandbox the Mercury adapter's run_command uses ----
+# ---- the Claude Bash sandbox's git and credential rules ----
 
 
 def _git_repo(path: Path) -> Path:
@@ -563,104 +562,6 @@ def _git_repo(path: Path) -> Path:
     path.mkdir()
     subprocess.run(["git", "init", "-q", str(path)], check=True)
     return path
-
-
-def test_command_argv_on_linux_protects_a_hooks_dir_that_does_not_exist_yet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """`git init --template=` leaves no hooks dir; a command must not be able to
-    create one and plant a hook there."""
-    import shutil
-
-    monkeypatch.setattr("orchestrator.worker.sys.platform", "linux")
-    monkeypatch.setattr("orchestrator.worker.require_sandbox_platform", lambda **_k: None)
-    work = _git_repo(tmp_path / "work")
-    shutil.rmtree(work / ".git" / "hooks")
-    argv = sandboxed_command_argv("echo hi", work)
-    hooks = str((work / ".git" / "hooks").resolve())
-    pairs = [(argv[i + 1], argv[i + 2]) for i, a in enumerate(argv) if a == "--ro-bind"]
-    sources = [src for src, dst in pairs if dst == hooks]
-    assert sources and Path(sources[0]).is_dir() and not any(Path(sources[0]).iterdir())
-
-
-def test_command_argv_on_linux_does_not_need_socat_but_probes_the_real_flags(monkeypatch: pytest.MonkeyPatch):
-    """socat is for the Claude CLI's network proxy; the command sandbox only needs
-    bwrap, and its probe must use the flags the real command uses."""
-    monkeypatch.setattr("orchestrator.worker.sys.platform", "linux")
-    monkeypatch.setattr("orchestrator.worker.shutil.which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
-    seen = {}
-
-    def run(argv, **_k):
-        seen["argv"] = argv
-
-        class Done:
-            returncode = 0
-            stderr = b""
-
-        return Done()
-
-    monkeypatch.setattr("orchestrator.worker.subprocess.run", run)
-    from orchestrator.worker import _BWRAP_FLAGS, require_sandbox_platform
-
-    require_sandbox_platform(need_socat=False, probe_args=_BWRAP_FLAGS)
-    assert "--proc" in seen["argv"] and "--dev" in seen["argv"]
-    with pytest.raises(ConfinementUnavailableError, match="socat"):
-        require_sandbox_platform()
-
-
-def test_command_argv_refuses_when_no_sandbox_can_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr("orchestrator.worker.sys.platform", "win32")
-    with pytest.raises(ConfinementUnavailableError):
-        sandboxed_command_argv("echo hi", tmp_path)
-
-
-@pytest.mark.skipif(
-    __import__("sys").platform != "darwin" or not os.path.exists("/usr/bin/sandbox-exec"),
-    reason="runs the real macOS sandbox",
-)
-def test_command_argv_really_confines_writes_on_macos(tmp_path: Path):
-    """Not a mock: the real Seatbelt profile refuses a write outside the worktree
-    (in a directory under the home dir, which is not a temp dir) and allows one inside."""
-    import shutil
-    import subprocess
-    import tempfile
-
-    work = tmp_path / "work"
-    work.mkdir()
-    outside = Path(tempfile.mkdtemp(dir=Path.home(), prefix=".orch-sandbox-test-"))
-    try:
-        inside = subprocess.run(sandboxed_command_argv(f"echo x > {work.resolve()}/in.txt", work), capture_output=True)
-        assert inside.returncode == 0 and (work / "in.txt").exists()
-        blocked = subprocess.run(sandboxed_command_argv(f"echo x > {outside}/out.txt", work), capture_output=True)
-        assert blocked.returncode != 0 and not (outside / "out.txt").exists()
-    finally:
-        shutil.rmtree(outside, ignore_errors=True)
-
-
-@pytest.mark.skipif(
-    __import__("sys").platform != "darwin" or not os.path.exists("/usr/bin/sandbox-exec"),
-    reason="runs the real macOS sandbox",
-)
-def test_command_sandbox_protects_the_git_dir_of_a_plain_repo_on_macos(tmp_path: Path):
-    """Not a mock: in a plain repo the .git dir is inside the worktree, so it
-    must be protected as an entry too (`mv .git .g` and rebuild), and its hooks
-    and config stay read-only, while a commit still works."""
-    import subprocess
-
-    from orchestrator.worker import worker_credential_env
-
-    work = _git_repo(tmp_path / "work")
-    # the Worker's own git environment: its global config is the empty one, so git does
-    # not read the (read-denied) ~/.gitconfig
-    env = {**os.environ, **worker_credential_env(tmp_path / "worker-env")}
-
-    def run(cmd: str):
-        return subprocess.run(sandboxed_command_argv(cmd, work), cwd=work, env=env, capture_output=True, text=True)
-
-    assert run("mv .git .g").returncode != 0 and (work / ".git").is_dir()
-    assert run("echo planted > .git/hooks/pre-commit").returncode != 0
-    assert not (work / ".git" / "hooks" / "pre-commit").exists()
-    assert run("echo '[core]' >> .git/config").returncode != 0
-    ok = run("echo x > f.txt && git add f.txt && git -c user.email=a@b.c -c user.name=p commit -qm probe && git log --format=%s")
-    assert ok.returncode == 0 and "probe" in ok.stdout
 
 
 def _linked_worktree(tmp_path: Path, branch: str = "orchestrator/t") -> tuple[Path, Path]:
@@ -675,76 +576,13 @@ def _linked_worktree(tmp_path: Path, branch: str = "orchestrator/t") -> tuple[Pa
     return base, work
 
 
-def test_command_argv_on_macos_in_a_plain_repo_keeps_the_git_dir_an_entry_with_hooks_and_config_read_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setattr("orchestrator.worker.sys.platform", "darwin")
-    monkeypatch.setattr("orchestrator.worker.os.path.exists", lambda _p: True)
-    work = _git_repo(tmp_path / "work")
-    argv = sandboxed_command_argv("echo hi", work)
-    assert argv[:2] == ["/usr/bin/sandbox-exec", "-p"] and argv[3:] == ["/bin/bash", "-c", "echo hi"]
-    profile = argv[2]
-    assert "(deny file-write*)" in profile and f'(subpath "{work.resolve()}")' in profile
-    denied = profile.split("(deny file-write* ")[-1]
-    git = (work / ".git").resolve()
-    assert f'(literal "{git}")' in denied and f'(subpath "{git / "hooks"}")' in denied and f'(literal "{git / "config"}")' in denied
+def test_the_claude_sandbox_needs_socat_on_linux(monkeypatch: pytest.MonkeyPatch):
+    from orchestrator.worker import require_sandbox_platform
 
-
-def test_command_argv_on_macos_in_a_linked_worktree_does_not_let_the_shared_git_dir_be_written(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    """The Worker's own admin dir, its own branch ref and reflog, and a create-only
-    object store: nothing else of the main checkout's .git."""
-    monkeypatch.setattr("orchestrator.worker.sys.platform", "darwin")
-    monkeypatch.setattr("orchestrator.worker.os.path.exists", lambda _p: True)
-    base, work = _linked_worktree(tmp_path)
-    profile = sandboxed_command_argv("true", work)[2]
-    common = (base / ".git").resolve()
-    admin = next((common / "worktrees").iterdir()).resolve()
-    allowed = profile.split("(deny file-write*)")[1].split("(allow file-write-create")[0]
-    assert f'(subpath "{admin}")' in allowed
-    assert f'(subpath "{common / "refs" / "heads" / "orchestrator" / "t"}")' in allowed
-    # nothing else of the shared dir is in the allow list, in particular not the dir itself
-    assert f'(subpath "{common}")' not in allowed
-    for name in ("HEAD", "index", "packed-refs", "info", "hooks", "config"):
-        assert f'"{common / name}"' not in allowed
-    assert f'(subpath "{common / "objects" / "info"}")' in profile.split("file-write-unlink ")[-1]
-    # create-only objects: new files and tmp_* files, never an existing object
-    assert f'(allow file-write-create (subpath "{common / "objects"}"))' in profile
-    assert "file-write-unlink (regex" in profile and "tmp_[^/]*" in profile
-    # the worktree's pointer and its link back to the shared dir cannot be rewritten
-    denied = profile.split("file-write-unlink ")[-1]  # the final deny rule names every write operation
-    assert "(deny file-write* file-write-create" in profile
-    assert f'(literal "{work.resolve() / ".git"}")' in denied
-    assert f'(literal "{admin / "commondir"}")' in denied and f'(literal "{admin / "gitdir"}")' in denied
-    # the keychain daemon and credential files
-    assert '(global-name "com.apple.SecurityServer")' in profile
-    assert f'(subpath "{Path.home() / ".ssh"}")' in profile.split("(deny file-read* ")[-1]
-
-
-def test_command_argv_on_linux_binds_only_what_a_linked_worktree_needs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("orchestrator.worker.sys.platform", "linux")
-    monkeypatch.setattr("orchestrator.worker.require_sandbox_platform", lambda **_k: None)
-    base, work = _linked_worktree(tmp_path)
-    argv = sandboxed_command_argv("echo hi", work)
-    assert argv[0] == "bwrap" and argv[1:4] == ["--ro-bind", "/", "/"] and argv[-3:] == ["/bin/bash", "-c", "echo hi"]
-    binds = [argv[i + 1] for i, a in enumerate(argv) if a == "--bind"]
-    common = (base / ".git").resolve()
-    assert str(work.resolve()) in binds
-    assert str(common / "objects") in binds and str(common / "refs" / "heads" / "orchestrator") in binds
-    assert str(common) not in binds and str(common / "refs" / "heads") not in binds
-    ro = [argv[i + 2] for i, a in enumerate(argv) if a == "--ro-bind"]
-    assert str(work.resolve() / ".git") in ro
-
-
-def test_command_argv_on_linux_refuses_a_worktree_branch_without_a_namespace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """`feature` lives directly in refs/heads, next to main: it cannot be made
-    writable without making main writable, so the command is refused."""
-    monkeypatch.setattr("orchestrator.worker.sys.platform", "linux")
-    monkeypatch.setattr("orchestrator.worker.require_sandbox_platform", lambda **_k: None)
-    _base, work = _linked_worktree(tmp_path, branch="feature")
-    with pytest.raises(ConfinementUnavailableError, match="no namespace"):
-        sandboxed_command_argv("true", work)
+    monkeypatch.setattr("orchestrator.worker.shutil.which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+    with pytest.raises(ConfinementUnavailableError, match="socat"):
+        require_sandbox_platform()
 
 
 def test_the_claude_sandbox_denies_the_shared_git_dir_path_by_path(tmp_path: Path):
@@ -758,6 +596,7 @@ def test_the_claude_sandbox_denies_the_shared_git_dir_path_by_path(tmp_path: Pat
         assert str(common / name) in deny
     assert str(common / "refs" / "heads" / "main") in deny or str(common / "refs" / "heads" / "master") in deny
     assert str(common / "objects" / "info") in deny and str(work.resolve() / ".git") in deny
+    assert str(common / "objects" / "pack") in deny
     own = common / "refs" / "heads" / "orchestrator" / "t"
     assert str(own) not in deny and str(common / "objects") not in deny
     assert str(Path.home() / ".ssh") in fs["denyRead"]
@@ -822,31 +661,6 @@ def test_apply_env_contract_removes_forge_and_cloud_credentials_from_the_worker_
         assert name in removed and name not in os.environ
 
 
-def test_macos_profile_denies_forged_packs_the_ssh_agent_socket_and_the_global_gitconfig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr("orchestrator.worker.sys.platform", "darwin")
-    monkeypatch.setattr("orchestrator.worker.os.path.exists", lambda _p: True)
-    base, work = _linked_worktree(tmp_path)
-    profile = sandboxed_command_argv("true", work)[2]
-    common = (base / ".git").resolve()
-    assert f'(subpath "{common / "objects" / "pack"}")' in profile.split("file-write-unlink ")[-1]
-    assert "com\\.apple\\.launchd" in profile and "(deny network-outbound (remote unix-socket" in profile
-    assert f'(subpath "{Path.home() / ".gitconfig"}")' in profile.split("(deny file-read* ")[-1]
-
-
-def test_linux_argv_protects_the_alternates_dir_and_creates_the_own_ref_dirs_on_the_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    import shutil
-
-    monkeypatch.setattr("orchestrator.worker.sys.platform", "linux")
-    monkeypatch.setattr("orchestrator.worker.require_sandbox_platform", lambda **_k: None)
-    base, work = _linked_worktree(tmp_path)
-    common = (base / ".git").resolve()
-    shutil.rmtree(common / "refs" / "heads" / "orchestrator")  # a branch that lives only in packed-refs
-    argv = sandboxed_command_argv("true", work)
-    ro = [argv[i + 2] for i, a in enumerate(argv) if a == "--ro-bind"]
-    assert str(common / "objects" / "info") in ro and str(common / "objects" / "pack") in ro
-    assert (common / "refs" / "heads" / "orchestrator").is_dir()
-
-
 def test_the_worktree_branch_is_read_fresh_not_cached(tmp_path: Path):
     import subprocess
 
@@ -856,15 +670,6 @@ def test_the_worktree_branch_is_read_fresh_not_cached(tmp_path: Path):
     assert _git_layout(work.resolve()).branch == "orchestrator/t"
     subprocess.run(["git", "-C", str(work), "switch", "-q", "-c", "orchestrator/other"], check=True)
     assert _git_layout(work.resolve()).branch == "orchestrator/other"
-
-
-def test_a_profile_path_with_a_quote_is_refused_not_mangled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr("orchestrator.worker.sys.platform", "darwin")
-    monkeypatch.setattr("orchestrator.worker.os.path.exists", lambda _p: True)
-    work = tmp_path / 'wo"rk'
-    work.mkdir()
-    with pytest.raises(ConfinementUnavailableError, match="quote"):
-        sandboxed_command_argv("true", work)
 
 
 def test_the_worker_starts_in_the_canonical_directory(tmp_path: Path):
@@ -935,9 +740,6 @@ def test_a_git_that_fails_refuses_the_claude_worker_instead_of_dropping_the_deni
     _failing_git(monkeypatch, match=failing, how=how)
     with pytest.raises(ConfinementUnavailableError):
         build_bash_sandbox(work)
-    if failing != "for-each-ref":  # the Seatbelt allow-list needs no ref listing; every other call it does need
-        with pytest.raises(ConfinementUnavailableError):
-            sandboxed_command_argv("true", work)
 
 
 def test_a_failed_git_call_is_not_cached(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

@@ -1,13 +1,13 @@
-import json
 import os
 import subprocess
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from orchestrator.orchestrator import OrchestratorConfig, run_orchestrator
+from orchestrator.ports import TurnResult
 from orchestrator.proxy import ProxyDecision
 from orchestrator.repo_registry import RepoPolicy
 from orchestrator.state import load_state
@@ -793,132 +793,66 @@ async def test_recon_runs_once_and_persists_findings(cfg: OrchestratorConfig, ex
     assert "mind the migrations" in mock_turn.call_args.kwargs["user_message"]
 
 
-# ---- E4: a Mercury worker end to end, behind the held-out gate ----
+# ---- a discontinued provider in the config stops the run ----
 
 
-def _pin_mercury_worker(home: Path) -> None:
-    (home / "config.toml").write_text(
+async def test_mercury_config_fails_the_run_with_a_clear_reason(cfg: OrchestratorConfig, executor_home: Path):
+    (executor_home / "config.toml").write_text(
         '[executors.worker]\nmodel_id = "mercury-2"\nprovider = "inception"\n'
     )
-
-
-async def test_mercury_worker_refused_without_held_out(cfg: OrchestratorConfig, executor_home: Path):
-    _pin_mercury_worker(executor_home)
     with patch("orchestrator.orchestrator._run_one_turn") as mock_turn:
         await run_orchestrator(cfg)
     state = load_state(cfg.state_dir / "state.json")
-    assert state.status == "stopped"
-    assert "held-out verifier" in (state.exit_reason or "")
+    assert state.status == "failed"
+    assert "Mercury was discontinued" in (state.exit_reason or "")
     mock_turn.assert_not_called()
 
 
-def _tool_event(call_id: str, name: str, args: str) -> dict:
-    return {
-        "model": "mercury-2",
-        "choices": [
-            {"delta": {"tool_calls": [{"index": 0, "id": call_id, "function": {"name": name, "arguments": args}}]}}
-        ],
-    }
+class _ScriptedAdapter:
+    """A WorkerAdapter that plays back one scripted turn per call, across sessions."""
 
+    def __init__(self, turns: list) -> None:
+        self.turns = turns
 
-async def test_mercury_worker_runs_a_real_turn_and_completes(tmp_path: Path, executor_home: Path):
-    """The real loop drives the real OpenAI-compatible session (only the provider
-    stream is scripted): the Worker writes a file through its confined tool,
-    the held-out gate passes, and the telemetry names Mercury."""
-    _pin_mercury_worker(executor_home)
-    repo = _repo_with_test(tmp_path)
-    cfg = _cfg_for_repo(tmp_path, repo, verify="true")
-    cfg.held_out_override = "test -f note.txt"
+    @asynccontextmanager
+    async def open(self):
+        yield self
 
-    def scripted(provider, **kw):
-        calls = [
-            [
-                _tool_event("c1", "write_file", '{"path": "note.txt", "content": "hi"}'),
-                {"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 5}},
-            ],
-            [
-                {"model": "mercury-2", "choices": [{"delta": {"content": "wrote note.txt"}}]},
-                {"choices": [], "usage": {"prompt_tokens": 120, "completion_tokens": 3}},
-            ],
-        ]
-
-        def stream(body):
-            yield from calls.pop(0)
-
-        return stream
-
-    with patch(
-        "orchestrator.adapters.openai_compat_worker.forward_chat_stream", side_effect=scripted
-    ), patch(
-        "orchestrator.orchestrator.run_proxy_decision",
-        return_value=ProxyDecision(action="stop", text="", reasoning="done"),
-    ):
-        await run_orchestrator(cfg)
-
-    state = load_state(cfg.state_dir / "state.json")
-    assert (repo / "note.txt").read_text() == "hi"
-    assert state.last_held_out is not None and state.last_held_out.status == "pass"
-    assert state.status == "completed"
-    (rec,) = [r for r in state.executor_records if r.role == "worker"]
-    assert rec.executor == "mercury" and rec.provider == "inception"
-    assert rec.call_count == 2
-    assert state.usage[-1].output_tokens == 8
+    async def run_turn(self, user_message: str, *, on_text=None) -> TurnResult:
+        return self.turns.pop(0)()
 
 
 async def test_handover_survives_into_the_fresh_leg(tmp_path: Path, executor_home: Path):
-    """The token watcher ends a Mercury turn, the loop hands over, and the fresh
-    leg finishes the task. What the handover recorded (the handover itself, its
-    turn's usage and record) must still be in state afterwards: the loop used to
-    carry on with its pre-handover copy and write it back over them."""
-    (executor_home / "config.toml").write_text(
-        '[executors.worker]\nmodel_id = "mercury-2"\nprovider = "inception"\n'
-        "\n[marlin_proxy.thresholds]\ncontext_handover_tokens = 1000\n"
-    )
+    """The loop hands over at the context threshold and the fresh leg finishes
+    the task. What the handover recorded (the handover itself, its turn's usage
+    and record) must still be in state afterwards: the loop used to carry on with
+    its pre-handover copy and write it back over them."""
+    (executor_home / "config.toml").write_text("[marlin_proxy.thresholds]\ncontext_handover_tokens = 1000\n")
     repo = _repo_with_test(tmp_path)
     cfg = _cfg_for_repo(tmp_path, repo, verify="true")
     cfg.held_out_override = "test -f note.txt"
     cfg.max_iterations = 5  # leg 1, the handover turn and leg 2 each count
-    doc ="## GOAL\nwrite note.txt\n\n## VERIFIED DONE (git-confirmed only)\n\n## NEXT EXACT ACTION\nwrite note.txt\n"
+    doc = "## GOAL\nwrite note.txt\n\n## VERIFIED DONE (git-confirmed only)\n\n## NEXT EXACT ACTION\nwrite note.txt\n"
 
-    def scripted(provider, **kw):
-        calls = [
-            # Leg 1: one tool round, and the prompt is already over the threshold.
-            [
-                _tool_event("c1", "list_dir", "{}"),
-                {"choices": [], "usage": {"prompt_tokens": 1500, "completion_tokens": 5}},
-            ],
-            # The handover turn: write the document, then the marker.
-            [
-                _tool_event("h1", "write_file", json.dumps({"path": "HANDOVER.md", "content": doc})),
-                {"choices": [], "usage": {"prompt_tokens": 1600, "completion_tokens": 40}},
-            ],
-            [
-                {"model": "mercury-2", "choices": [{"delta": {"content": "HANDOVER_COMPLETE"}}]},
-                {"choices": [], "usage": {"prompt_tokens": 1700, "completion_tokens": 3}},
-            ],
-            # Leg 2, a fresh session: do the work.
-            [
-                _tool_event("c2", "write_file", '{"path": "note.txt", "content": "hi"}'),
-                {"choices": [], "usage": {"prompt_tokens": 300, "completion_tokens": 5}},
-            ],
-            [
-                {"model": "mercury-2", "choices": [{"delta": {"content": "wrote note.txt"}}]},
-                {"choices": [], "usage": {"prompt_tokens": 320, "completion_tokens": 3}},
-            ],
-        ]
+    def leg_one():
+        return TurnResult(chunks=["looked around"], context_tokens=1500)
 
-        def stream(body):
-            yield from calls.pop(0)
+    def handover_turn():
+        (repo / "HANDOVER.md").write_text(doc)
+        return TurnResult(chunks=["HANDOVER_COMPLETE"], context_tokens=1700)
 
-        return stream
+    def leg_two():
+        (repo / "note.txt").write_text("hi")
+        return TurnResult(chunks=["wrote note.txt"], context_tokens=300)
 
+    adapter = _ScriptedAdapter([leg_one, handover_turn, leg_two])
     decisions = [
         ProxyDecision(action="reply", text="Continue.", reasoning="not done"),
         ProxyDecision(action="stop", text="", reasoning="done"),
     ]
-    with patch(
-        "orchestrator.adapters.openai_compat_worker.forward_chat_stream", side_effect=scripted
-    ), patch("orchestrator.orchestrator.run_proxy_decision", side_effect=decisions):
+    with patch("orchestrator.orchestrator.resolve_worker_adapter", return_value=adapter), patch(
+        "orchestrator.orchestrator.run_proxy_decision", side_effect=decisions
+    ):
         await run_orchestrator(cfg)
 
     state = load_state(cfg.state_dir / "state.json")
@@ -926,8 +860,7 @@ async def test_handover_survives_into_the_fresh_leg(tmp_path: Path, executor_hom
     assert (repo / "note.txt").read_text() == "hi"
     assert len(state.handovers) == 1 and state.handovers[0].at_turn == 2
     # Three Worker turns were paid for: leg 1, the handover turn, leg 2.
-    worker_records = [r for r in state.executor_records if r.role == "worker"]
-    assert [r.call_count for r in worker_records] == [1, 2, 2]
+    assert len([r for r in state.executor_records if r.role == "worker"]) == 3
     assert len(state.usage) == 3
     # The seed carried the document; it must not stay in the tree to be committed.
     assert not (repo / "HANDOVER.md").exists()

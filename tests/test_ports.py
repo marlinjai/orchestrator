@@ -1,12 +1,10 @@
 """Tests for the hexagonal executor ports (E2): adapter resolution, the
-provider/reasoning_effort profile fields, and a fake WorkerPort turn through
+provider profile field, and a fake WorkerPort turn through
 the loop's _run_one_turn seam.
 
 Covers the plan's verification bullets (docs/plans/2026-07-24-hexagonal-executor-ports.md):
 - adapter resolution table: anthropic -> ClaudeWorkerAdapter, anything else refused;
-- judge-invariant regression: a non-Claude worker without the E4 gate is refused;
 - profile validation: provider required for non-default models, never inferred;
-  reasoning_effort is Inception-only and enum-checked;
 - a fake WorkerSession drives _run_one_turn and yields correct usage mapping.
 """
 
@@ -34,34 +32,10 @@ def test_anthropic_worker_resolves_to_claude_adapter():
     assert isinstance(adapter, WorkerAdapter)  # satisfies the port protocol
 
 
-def test_non_claude_worker_is_refused_without_a_held_out_verifier(tmp_path):
-    """The E4 gate: non-Claude code-writing needs a held-out verifier."""
-    prof = ExecutorProfile(role="worker", model_id="mercury-2", provider="inception")
-    with pytest.raises(ValueError, match="held-out verifier"):
-        resolve_worker_adapter(
-            prof, claude_options=object(), work_dir=tmp_path, state_path=tmp_path / "s.json"
-        )
-
-
-def test_non_claude_worker_passes_the_gate_with_a_held_out_verifier(tmp_path):
-    from orchestrator.adapters.openai_compat_worker import OpenAICompatWorkerAdapter
-
-    prof = ExecutorProfile(role="worker", model_id="mercury-2", provider="inception")
-    adapter = resolve_worker_adapter(
-        prof,
-        claude_options=object(),
-        held_out_verify="pytest held_out/",
-        work_dir=tmp_path,
-        state_path=tmp_path / "s.json",
-    )
-    assert isinstance(adapter, OpenAICompatWorkerAdapter)
-    assert isinstance(adapter, WorkerAdapter)
-
-
-def test_provider_without_a_forward_route_is_refused():
+def test_provider_without_an_adapter_is_refused():
     prof = ExecutorProfile(role="worker", model_id="gpt-x", provider="openai")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="no worker adapter"):
-        resolve_worker_adapter(prof, claude_options=object(), held_out_verify="x")
+        resolve_worker_adapter(prof, claude_options=object())
 
 
 def test_default_resolution_yields_claude_worker_adapter(tmp_path):
@@ -72,25 +46,22 @@ def test_default_resolution_yields_claude_worker_adapter(tmp_path):
     assert isinstance(adapter, ClaudeWorkerAdapter)
 
 
-# ---- provider / reasoning_effort validation ----
+# ---- provider validation ----
 
 
 def test_provider_required_for_non_default_model(tmp_path):
     p = tmp_path / "config.toml"
-    p.write_text('[executors.recon]\nmodel_id = "mercury-2"\n')
+    p.write_text('[executors.recon]\nmodel_id = "gpt-x"\n')
     with pytest.raises(ValueError, match="provider is required"):
         load_executor_config(p)
 
 
 def test_provider_never_inferred_from_model_id(tmp_path):
-    """A mercury-looking model id without an explicit provider fails loud;
-    with provider it routes to inception."""
+    """A Claude-looking model id still has to name its provider."""
     p = tmp_path / "config.toml"
-    p.write_text('[executors.recon]\nmodel_id = "mercury-2"\nprovider = "inception"\n')
-    prof = resolve_executor("recon", config_path=p)
-    assert prof.provider == "inception"
-    assert prof.is_mercury is True
-    assert prof.is_claude is False
+    p.write_text('[executors.recon]\nmodel_id = "claude-sonnet-5"\n')
+    with pytest.raises(ValueError, match="never inferred"):
+        resolve_executor("recon", config_path=p)
 
 
 def test_unknown_provider_rejected(tmp_path):
@@ -100,39 +71,9 @@ def test_unknown_provider_rejected(tmp_path):
         load_executor_config(p)
 
 
-def test_reasoning_effort_rejected_for_anthropic(tmp_path):
-    p = tmp_path / "config.toml"
-    p.write_text(
-        '[executors.worker]\nmodel_id = "claude-opus-4-8"\nreasoning_effort = "low"\n'
-    )
-    with pytest.raises(ValueError, match="Inception-only"):
-        load_executor_config(p)
-
-
-def test_reasoning_effort_enum_checked(tmp_path):
-    p = tmp_path / "config.toml"
-    p.write_text(
-        '[executors.recon]\nmodel_id = "mercury-2"\nprovider = "inception"\n'
-        'reasoning_effort = "turbo"\n'
-    )
-    with pytest.raises(ValueError, match="reasoning_effort must be one of"):
-        load_executor_config(p)
-
-
-def test_reasoning_effort_accepted_for_inception(tmp_path):
-    p = tmp_path / "config.toml"
-    p.write_text(
-        '[executors.recon]\nmodel_id = "mercury-2"\nprovider = "inception"\n'
-        'reasoning_effort = "instant"\n'
-    )
-    prof = resolve_executor("recon", config_path=p)
-    assert prof.reasoning_effort == "instant"
-
-
 def test_default_profile_provider_is_anthropic(tmp_path):
     prof = resolve_executor("worker", config_path=tmp_path / "nope.toml")
     assert prof.provider == "anthropic"
-    assert prof.reasoning_effort is None
     assert prof.is_claude is True
 
 
@@ -217,7 +158,7 @@ async def test_run_one_turn_keeps_model_non_null_when_session_omits_it(tmp_path)
     assert load_state(path).usage[0].model == ""
 
 
-# ---- model pinning / provider model_id requirements ----
+# ---- model pinning ----
 
 
 def test_non_default_anthropic_worker_model_is_pinned_on_options():
@@ -238,10 +179,3 @@ def test_default_worker_model_leaves_options_untouched():
         ExecutorProfile(role="worker", model_id="claude-opus-4-8"), claude_options=opts
     )
     assert adapter._options is opts
-
-
-def test_inception_requires_explicit_model_id(tmp_path):
-    p = tmp_path / "config.toml"
-    p.write_text('[executors.recon]\nprovider = "inception"\n')
-    with pytest.raises(ValueError, match="model_id is required for provider 'inception'"):
-        load_executor_config(p)

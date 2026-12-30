@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Removed
+
+- **The Mercury (Inception) provider**, discontinued by Inception on 2026-12-28:
+  the `inception` provider and `reasoning_effort`, the Mercury recon path and its
+  secrets-proxy forward, the OpenAI-compatible Worker adapter (nothing else could
+  use it) with its command sandbox and early-ending token watcher, and
+  `scripts/mercury_race.py`. A `config.toml`, executors overlay or `repos.toml`
+  that still names it is refused with a message saying why, never run on Claude
+  instead. `state.json` files from old Mercury runs still load.
+
 ### Security
 
 - **A Worker could write anywhere on the machine; the worktree guard never ran.**

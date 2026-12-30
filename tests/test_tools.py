@@ -113,7 +113,7 @@ async def test_update_state_step_completed_unknown_id_warns(state_path: Path):
     assert "warning" in result["content"][0]["text"].lower()
 
 
-# ---- update_state: late reports upgrade reconciled entries (the Mercury tail) ----
+# ---- update_state: late reports upgrade reconciled entries (the late-report tail) ----
 
 
 async def _call(state_path, **args):

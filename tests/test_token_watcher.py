@@ -7,21 +7,20 @@ from orchestrator.executor import ExecutorProfile, handover_threshold, load_exec
 from orchestrator.state import IterationUsage, context_size
 
 CLAUDE = ExecutorProfile(role="worker", model_id="claude-opus-4-8")
-MERCURY = ExecutorProfile(role="worker", model_id="mercury-2", provider="inception")
+SMALL = ExecutorProfile(role="worker", model_id="claude-opus-4-8", context_window_tokens=128_000)
 
 
 def test_threshold_is_capped_at_seventy_percent_of_the_window():
-    assert handover_threshold(MERCURY, 200_000) == 89_600  # 0.7 x 128K
+    assert handover_threshold(SMALL, 200_000) == 89_600  # 0.7 x 128K
     assert handover_threshold(CLAUDE, 200_000) == 140_000
     assert handover_threshold(CLAUDE, 80_000) == 80_000  # the operator value when lower
-    assert handover_threshold(MERCURY, 0) == 0  # disabled stays disabled
+    assert handover_threshold(SMALL, 0) == 0  # disabled stays disabled
 
 
 def test_window_override_from_config(tmp_path):
     p = tmp_path / "config.toml"
     p.write_text(
-        '[executors.worker]\nmodel_id = "mercury-2"\nprovider = "inception"\n'
-        "context_window_tokens = 32000\n"
+        "[executors.worker]\ncontext_window_tokens = 32000\n"
     )
     prof = load_executor_config(p)["worker"]
     assert prof.context_window == 32_000

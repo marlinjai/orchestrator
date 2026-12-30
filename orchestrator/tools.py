@@ -22,8 +22,8 @@ def _record_commit(state, sha: str, message: str) -> str:
 
     A report that matches a commit reconcile already found in git upgrades that
     entry to self-reported instead of appending a duplicate. Before this, a
-    Worker that reported a commit after the end-of-turn reconcile (Mercury,
-    in the 2026-09-28 race) left the "not self-reported" flag set forever, and
+    Worker that reported a commit after the end-of-turn reconcile (seen in
+    a 2026-09-28 run) left the "not self-reported" flag set forever, and
     the Decision Proxy kept sending it back until the stagnation guard stopped
     a run whose work was already done.
     """
@@ -134,9 +134,7 @@ def build_update_state_handler(
     return handler
 
 
-# The update_state tool contract, shared by every worker adapter: the Claude SDK
-# MCP tool below and the OpenAI-compatible adapter's native function tool, so a
-# Worker reports progress identically whatever model runs it. Explicit JSON
+# The update_state tool contract behind the Claude SDK MCP tool below. Explicit JSON
 # schema with `required`, because dict-shorthand @tool makes every field required.
 UPDATE_STATE_DESCRIPTION = (
     "Update the orchestrator's state.json. Use after each meaningful step. "

@@ -11,7 +11,7 @@ Covers:
 - the token-usage fix: usage deduplicated per ``message_id`` and the
   ``ResultMessage`` total no longer added on top;
 - recon telemetry: appended to ``executor_records`` and pointed at by
-  ``last_recon``, one call row for a Mercury round trip, none for Claude;
+  ``last_recon``, no fabricated call rows; state from old runs still loads;
 - the loop persists one worker record per turn across the post-turn reload.
 """
 
@@ -283,19 +283,6 @@ def _findings(executor: str, model_id: str, elapsed_ms: int, ok: bool = True):
     )
 
 
-def test_mercury_recon_record_has_one_round_trip_call():
-    state = State(task_id="t", goal="g", iteration=0)
-    record_recon(state, _findings("mercury", "mercury-2", 1234))
-    rec = state.last_recon
-    assert rec is not None
-    assert state.executor_records == [rec]
-    assert rec.role == "recon"
-    assert rec.executor == "mercury"
-    assert rec.provider == "inception"
-    assert rec.call_count == 1
-    assert rec.total_response_ms == 1234
-
-
 def test_claude_recon_record_claims_no_call_rows():
     state = State(task_id="t", goal="g")
     record_recon(state, _findings("claude", "claude-opus-4-8", 800, ok=False))
@@ -306,11 +293,28 @@ def test_claude_recon_record_claims_no_call_rows():
     assert rec.total_response_ms is None
 
 
+def test_state_from_an_old_mercury_run_still_loads(tmp_path):
+    """A state.json written while Mercury existed keeps its records and can be
+    resumed and shown; only new config naming Mercury is refused."""
+    from orchestrator.state import load_state, save_state
+
+    old = ExecutorRecord.build(
+        role="recon", executor="mercury", provider="inception", model_id="mercury-2",
+        elapsed_ms=900, findings="old findings", calls=[CallLatency(response_ms=900, server_ms=700)],
+    )
+    path = tmp_path / "state.json"
+    save_state(path, State(task_id="t", goal="g", executor_records=[old], last_recon=old))
+    loaded = load_state(path)
+    assert loaded.last_recon.executor == "mercury"
+    assert loaded.last_recon.findings == "old findings"
+    assert loaded.executor_records[0].total_server_ms == 700
+
+
 def test_executor_records_round_trip_through_state_json(tmp_path):
     from orchestrator.state import load_state, save_state
 
     state = State(task_id="t", goal="g")
-    record_recon(state, _findings("mercury", "mercury-2", 10))
+    record_recon(state, _findings("claude", "claude-opus-4-8", 10))
     path = tmp_path / "state.json"
     save_state(path, state)
     loaded = load_state(path)

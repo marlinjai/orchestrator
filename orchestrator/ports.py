@@ -4,15 +4,14 @@ speaks to, with the concrete model/provider hidden behind adapters.
 This is the E2 slice of docs/plans/2026-07-24-hexagonal-executor-ports.md. The
 port is drawn at the WHOLE-TURN boundary: "run one agentic turn against a
 workspace and return what happened." Provider-specific machinery (the Claude
-Agent SDK session, or an OpenAI-compatible tool loop in a later wave) lives in
+Agent SDK session) lives in
 ``orchestrator/adapters/``; the control loop never imports a provider SDK
 through this module.
 
 Leaf module: no SDK import, no adapter import (it imports only the pydantic
 ``CallLatency`` telemetry model from ``state``). ``TurnResult`` is deliberately
-provider-neutral; anything Claude-specific (MCP servers, hook isolation) or
-Inception-specific (reasoning_effort) is configured on the adapter, never
-threaded through the port.
+provider-neutral; anything Claude-specific (MCP servers, hook isolation) is
+configured on the adapter, never threaded through the port.
 """
 
 from __future__ import annotations
@@ -62,11 +61,7 @@ class WorkerSession(Protocol):
     loop iterates turns against the same session so the worker keeps context);
     the adapter owns whatever connection/process backs it."""
 
-    async def run_turn(
-        self, user_message: str, *, on_text: OnText | None = None, checkpoint: bool = False
-    ) -> TurnResult:
-        """``checkpoint`` marks the handover turn: the token watcher must let it
-        run to completion instead of ending it early at the context threshold."""
+    async def run_turn(self, user_message: str, *, on_text: OnText | None = None) -> TurnResult:
         ...
 
 
