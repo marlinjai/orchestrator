@@ -4,6 +4,8 @@ title: Mercury round two, the race on real repositories
 date: 2026-10-02
 ---
 
+**Cannot be run any more:** Inception shut the Mercury API down on 2026-12-28 and `scripts/mercury_race.py` was removed; the goals and results stay as history.
+
 # Mercury round two
 
 Round one (`../mercury-race/`) asked whether Inception's `mercury-2` reaches a verified result sooner

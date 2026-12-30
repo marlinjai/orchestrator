@@ -14,6 +14,7 @@ from orchestrator.adapters import resolve_worker_adapter
 from orchestrator.bundled import bundled_persona
 from orchestrator.config import MarlinProxyConfig, apply_task_overrides, load_config
 from orchestrator.executor import (
+    CLAUDE_MODEL_ID,
     ExecutorProfile,
     handover_threshold,
     ReconFindings,
@@ -259,7 +260,6 @@ async def _run_one_turn(
     state: State,
     profile: ExecutorProfile,
     out_console: Console | None = None,
-    checkpoint: bool = False,
 ) -> tuple[list[str], IterationUsage, ExecutorRecord]:
     """Run one Worker turn through the WorkerPort and return its text chunks,
     token usage and executor telemetry record (the per-call latency
@@ -282,9 +282,6 @@ async def _run_one_turn(
     result = await session.run_turn(
         user_message,
         on_text=lambda text: out.print(f"[dim]worker:[/dim] {text}", end=""),
-        # Only the handover turn passes the flag, so ordinary turns keep the
-        # plain two-argument call.
-        **({"checkpoint": True} if checkpoint else {}),
     )
     usage.input_tokens = result.input_tokens
     usage.output_tokens = result.output_tokens
@@ -337,9 +334,8 @@ def _load_marlin(cfg: OrchestratorConfig, goal_text: str) -> tuple[MarlinProxyCo
 
 async def _claude_recon(question: str) -> str:
     """Claude recon fallback: a single read-only Claude turn that answers a
-    reconnaissance question with no tools and no repo access. This keeps the
-    recon role on Claude (the default and the fallback when Mercury is
-    unavailable). Mirrors the Decision Proxy's own model.
+    reconnaissance question with no tools and no repo access. Mirrors the
+    Decision Proxy's own model.
     """
     from claude_agent_sdk import ClaudeAgentOptions, query
 
@@ -365,40 +361,15 @@ async def run_recon(
     *,
     state: State | None = None,
     config_path: Path | None = None,
-    transport=None,
 ) -> ReconFindings:
     """Run a read-only reconnaissance question through the per-role executor seam.
 
-    This is the ONE real call site of the Wave-2 per-role routing seam. It
-    resolves the ``recon`` role (Claude by default), and ONLY when an operator
-    config points it at Mercury does the non-Claude path run, with the Inception
-    key injected server-side. A Mercury failure falls back to Claude recon (never
-    a silent skip). The Worker and BOTH Proxies stay on Claude -- recon is the
-    only non-Claude surface this slice enables, asserted in tests.
-
-    Records the ``time_to_verified_result`` telemetry on ``state.last_recon``
-    (logged only, never a gate input).
+    Resolving the ``recon`` role validates its config first (a config naming a
+    discontinued provider raises here, never a silent Claude run). Records the
+    ``time_to_verified_result`` telemetry on ``state.last_recon`` (logged only,
+    never a gate input).
     """
-    # Lazy import so the SDK-backed Claude fallback wires through the orchestrator
-    # without executor.py importing the SDK.
-    from orchestrator.executor import resolve_executor as _resolve, run_mercury_recon
-    from orchestrator.executor import MercuryUnavailable
-
-    profile = _resolve("recon", config_path=config_path)
-
-    if profile.is_mercury:
-        try:
-            findings = run_mercury_recon(question, profile=profile, transport=transport)
-            logger.info(
-                "recon served by mercury (%s) in %dms", profile.model_id, findings.elapsed_ms
-            )
-            if state is not None:
-                record_recon(state, findings)
-            return findings
-        except MercuryUnavailable as e:
-            logger.warning(
-                "mercury recon unavailable (%s); falling back to Claude recon", e
-            )
+    resolve_executor("recon", config_path=config_path)
 
     start = time.monotonic()
     answer = await _claude_recon(question)
@@ -407,7 +378,7 @@ async def run_recon(
         question=question,
         findings=answer,
         executor="claude",
-        model_id=profile.model_id if profile.is_claude else "claude-opus-4-8",
+        model_id=CLAUDE_MODEL_ID,
         elapsed_ms=elapsed_ms,
         ok=bool(answer.strip()),
     )
@@ -506,7 +477,6 @@ async def _execute_handover(
         state=state,
         profile=worker_profile,
         out_console=local_console,
-        checkpoint=True,
     )
     worker_output = "".join(handover_chunks)
 
@@ -810,9 +780,7 @@ async def run_orchestrator(cfg: OrchestratorConfig) -> None:
         # WorkerPort resolution (hexagonal seam, E2): the loop talks to a
         # provider-neutral session; the adapter owns the SDK. With no operator
         # [executors.worker] config this resolves to the Claude adapter and is
-        # byte-for-byte the pre-port behavior. A non-Claude worker provider runs
-        # only behind the E4 gate (a held-out verifier resolved above); without
-        # one it is refused loudly here at startup, before any turn runs.
+        # byte-for-byte the pre-port behavior.
         # A malformed [executors] config is an operator error, not a refusal:
         # persist it as `failed` (terminal notify fires in `finally`) instead of
         # leaving the run stuck in `running`.
@@ -832,10 +800,6 @@ async def run_orchestrator(cfg: OrchestratorConfig) -> None:
             worker_adapter = resolve_worker_adapter(
                 worker_profile,
                 claude_options=options,
-                held_out_verify=state.held_out_verify,
-                work_dir=work_dir,
-                state_path=state_path,
-                context_limit=handover_at,
             )
         except ValueError as e:
             state.status = "stopped"

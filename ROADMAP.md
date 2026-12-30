@@ -4,6 +4,9 @@ Living tracker for orchestrator work. Read top to bottom: shipped at the top, in
 
 ## Shipped
 
+### Mercury retired (2026-12-30)
+- Inception shut the Mercury API down on 2026-12-28. Removed the `inception` provider, the Mercury recon path and its proxy forward, the OpenAI-compatible Worker adapter and its command sandbox, and the race script. A config or `repos.toml` still naming Mercury is refused with that reason; state from old runs still loads. The Mercury entries below are history.
+
 ### Mercury round two: the race on real repositories, Mercury does not pass (2026-10-02)
 - **`scripts/mercury_race.py run --bench <dir>`**: a repo bench (`bench.toml` plus `goals/`) races on a real repository. Every attempt gets a fresh clone of the bench's base and its setup command, then one `orchestrator start` with the bench's hidden-test command; scoring and the exit criterion are round one's, unchanged.
 - **`bench/mercury-round-two`**: 5 goals in `marlinjai/email-editor`, 5 in the heads-up display app of `marlinjai/agentic-os-platform`, each proven fair (hidden tests fail on an untouched clone, pass with a reference solution).

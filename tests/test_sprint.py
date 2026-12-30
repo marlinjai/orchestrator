@@ -268,10 +268,10 @@ async def test_refuses_a_goal_without_verify(tmp_path):
     assert slicer.calls == 0
 
 
-async def test_refuses_a_non_claude_worker_without_held_out(tmp_path, monkeypatch):
+async def test_refuses_a_non_default_worker_model_without_held_out(tmp_path, monkeypatch):
     home = tmp_path / "cfg"
     home.mkdir()
-    (home / "config.toml").write_text('[executors.worker]\nmodel_id = "mercury-2"\nprovider = "inception"\n')
+    (home / "config.toml").write_text('[executors.worker]\nmodel_id = "claude-sonnet-5"\nprovider = "anthropic"\n')
     monkeypatch.setenv("ORCHESTRATOR_CONFIG_HOME", str(home))
     repo = _repo(tmp_path)
     slicer = _Slicer(_plan(1))

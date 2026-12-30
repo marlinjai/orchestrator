@@ -4,6 +4,8 @@ title: Mercury race benchmark (E4b)
 date: 2026-09-28
 ---
 
+**Cannot be run any more:** Inception shut the Mercury API down on 2026-12-28 and `scripts/mercury_race.py` was removed; the goals and results stay as history.
+
 # Mercury race benchmark
 
 The benchmark for phase E4b of `docs/plans/2026-07-24-hexagonal-executor-ports.md`: does Inception's

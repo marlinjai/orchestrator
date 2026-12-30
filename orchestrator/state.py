@@ -113,8 +113,7 @@ class CallLatency(BaseModel):
     tokens (the Claude SDK does not without partial messages, so it leaves both
     ``None``). ``tool_ms``: tool execution between this call and the next.
     ``server_ms``: the provider's own reported processing time for the call
-    (Inception's ``server_timing.server_latency_ms``), so the gap to
-    ``response_ms`` is network plus secrets-proxy overhead.
+    (``None`` on Claude), so the gap to ``response_ms`` is network overhead.
     """
 
     response_ms: int | None = None
@@ -132,9 +131,10 @@ def _sum_known(values: list[int | None]) -> int | None:
 
 class ExecutorRecord(BaseModel):
     """Per-role executor telemetry (the `time_to_verified_result` hook): which
-    executor served a role (`claude` / `mercury`), on which provider and model,
-    the wall-clock, and the per-call latency decomposition with rollups, so a
-    Mercury cohort can be compared against a Claude baseline. One record per
+    executor served a role (`claude`; old runs may say `mercury`, a provider
+    discontinued on 2026-12-28), on which provider and model,
+    the wall-clock, and the per-call latency decomposition with rollups, so
+    cohorts of runs can be compared. One record per
     Worker turn and per recon call. LOGGED telemetry only, NEVER a gate input
     (consistent with Wave 0: self-report/confidence is recorded, never gated).
 
@@ -260,8 +260,8 @@ class State(BaseModel):
         migrated = {
             **recon,
             "role": "recon",
-            # Pre-E3 recon only ever ran on these two executors; mirrors
-            # executor._EXECUTOR_PROVIDER, inlined so state.py stays a leaf.
+            # Pre-E3 recon only ever ran on these two executors. The mercury
+            # entry stays so an old run's state still loads as what it was.
             "provider": {"claude": "anthropic", "mercury": "inception"}.get(
                 recon.get("executor"), "anthropic"
             ),

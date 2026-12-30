@@ -169,3 +169,11 @@ def test_resolve_default_when_no_remote(tmp_path: Path, git_repo: Path):
     assert pol.source == "default"
     assert pol.remote is None
     assert pol.held_out_verify is None
+
+
+@pytest.mark.parametrize("line", ['provider = "inception"', 'model_id = "mercury-2"', 'model = "mercury-2.5"'])
+def test_registry_naming_mercury_is_refused(tmp_path, line):
+    p = tmp_path / "repos.toml"
+    p.write_text(f'[repos."github.com/o/r"]\nstakes_tier = 2\n{line}\n')
+    with pytest.raises(ValueError, match="Mercury was discontinued"):
+        load_repo_registry(p)

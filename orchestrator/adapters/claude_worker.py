@@ -112,9 +112,7 @@ class ClaudeWorkerSession:
         self._client = client
         self._clock = clock
 
-    async def run_turn(
-        self, user_message: str, *, on_text: OnText | None = None, checkpoint: bool = False
-    ) -> TurnResult:
+    async def run_turn(self, user_message: str, *, on_text: OnText | None = None) -> TurnResult:
         result = TurnResult()
         tracker = _CallTracker(self._clock())
         # Last usage seen per model call (every content block repeats it), and

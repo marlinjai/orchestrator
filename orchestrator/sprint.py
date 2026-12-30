@@ -330,7 +330,7 @@ async def run_sprint(
         return finish(
             sprint,
             "stopped",
-            f"sprint refused: worker provider {worker.provider!r} needs a held-out verifier "
+            f"sprint refused: worker model {worker.model_id!r} needs a held-out verifier "
             "(repo registry held_out_verify or --held-out)",
         )
     if not planner.is_claude:

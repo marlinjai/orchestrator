@@ -26,6 +26,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+from orchestrator.discontinued import reject_discontinued
 from orchestrator.guardrails import bash_allowed
 
 
@@ -166,6 +167,7 @@ def load_repo_registry(path: Path | None = None) -> dict[str, RepoPolicy]:
         data = tomllib.loads(cfg_path.read_text())
     except tomllib.TOMLDecodeError as e:
         raise ValueError(f"repo registry malformed: {cfg_path}: {e}") from e
+    reject_discontinued(data, cfg_path)
 
     repos = data.get("repos", {})
     if not isinstance(repos, dict):

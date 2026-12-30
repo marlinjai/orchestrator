@@ -5,7 +5,7 @@ verify: uv run pytest -q && uv run ruff check orchestrator/ tests/
 # Wave 2 / leaf L8. Decision source:
 #   knowledge-base/plans/2026-06-17-autonomous-dev-platform-roadmap.md (Wave 3: "best-of-N", still gated on the held-out verifier; section 4 trust prereq)
 #   docs/handovers/2026-06-20-roadmap-driver-handover.md (L8: cheap on subscription, GATED on the held-out verifier; selection certified by held-out-green, never a Worker-visible signal)
-# depends_on: [orchestrator-executor-profile-mercury-recon]  (L4, MERGED) + held-out verifier (MERGED)
+# depends_on: the per-role executor seam (L4, MERGED) + held-out verifier (MERGED)
 shared_state: [state-schema]
 ---
 
