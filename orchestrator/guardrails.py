@@ -98,6 +98,10 @@ MODEL_PRICING: dict[str, tuple[float, float, float, float]] = {
     "opus": (15.0, 75.0, 1.5, 18.75),
     "sonnet": (3.0, 15.0, 0.30, 3.75),
     "haiku": (1.0, 5.0, 0.10, 1.25),
+    # Historical: Inception shut Mercury down on 2026-12-28 and no run can use it.
+    # Kept because the estimate is recomputed from all stored usage, so a task
+    # resumed from before then would otherwise be priced as Sonnet and hit its cap.
+    "mercury": (0.25, 0.75, 0.25, 0.25),
 }
 DEFAULT_PRICING: tuple[float, float, float, float] = (3.0, 15.0, 0.30, 3.75)
 

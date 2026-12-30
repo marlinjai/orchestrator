@@ -138,6 +138,12 @@ def test_estimate_cost_usd_unknown_model_uses_default():
     assert estimate_cost_usd(usage) == pytest.approx(3.0)
 
 
+def test_estimate_cost_usd_keeps_the_old_price_for_stored_mercury_usage():
+    # A task resumed from before the shutdown still carries mercury usage rows.
+    usage = [IterationUsage(iteration=0, model="mercury-3", input_tokens=10_000_000, output_tokens=1_000_000)]
+    assert estimate_cost_usd(usage) == pytest.approx(3.25)
+
+
 def test_estimate_cost_usd_empty():
     assert estimate_cost_usd([]) == 0.0
 

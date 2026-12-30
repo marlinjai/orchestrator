@@ -7,7 +7,6 @@ revised: 2026-09-28 (revived after PR #14 closed unmerged; E1 to E4 shipped the 
 owner: marlin
 supersedes: none
 related:
-  - goals/orchestrator-executor-profile-mercury-recon.md
   - docs/handovers/2026-06-18-wave0-reliability-and-multimodel-handover.md
   - ROADMAP.md (Wave 2 per-role executor seam)
 ---
